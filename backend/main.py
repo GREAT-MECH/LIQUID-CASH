@@ -236,6 +236,32 @@ def find_trend_liquidity_levels(
     return bsl, bsl_idx, ssl, ssl_idx
 
 
+def _find_order_block_zone(
+    df: pd.DataFrame,
+    pivot_idx: int,
+    direction: str,
+    lookback: int = 10,
+) -> Optional[Tuple[float, float]]:
+    """
+    Finds the relevant order block / order flow candle around the liquidity sweep:
+    - For BUY setups, locates the opposing bearish candle (close < open) around/prior to the sweep.
+    - For SELL setups, locates the opposing bullish candle (close > open) around/prior to the sweep.
+    """
+    start_search = max(0, pivot_idx - lookback)
+    for b_idx in range(pivot_idx, start_search - 1, -1):
+        row = df.iloc[b_idx]
+        o_val = float(row["open"])
+        c_val = float(row["close"])
+        h_val = float(row["high"])
+        l_val = float(row["low"])
+
+        if direction == "BUY" and c_val < o_val:
+            return l_val, h_val
+        if direction == "SELL" and c_val > o_val:
+            return l_val, h_val
+    return None
+
+
 def analyze_maee_liquidity(
     df: pd.DataFrame,
     pair: str,
@@ -243,13 +269,14 @@ def analyze_maee_liquidity(
     ignore_session: bool = False,
 ):
     """
-    Manual Strategy Automation (1:3 R:R):
-    1. Identify trend direction (UP or DOWN) via EMA 50 / EMA 200
-    2. Find previous liquidity in the trend (prev_ssl in UP trend, prev_bsl in DOWN trend)
-    3. Detect sweep of previous liquidity + reversal back into order block / order flow
-       with a confirming candle in the trend direction
-    4. Place Stop Loss strictly 2.0 pips past the swept liquidity level
-    5. Set Take Profit at exact 1:3 R:R (Entry +/- 3.0 * Risk)
+    LIQUID CASH Strategy (1:3 R:R):
+    1. Identify trend direction (UP or DOWN) via EMA 50 / EMA 200 and price structure.
+    2. Detect a liquidity sweep of prior swing liquidity (SSL in uptrend, BSL in downtrend).
+    3. Identify the order block / order flow zone tied to the sweep and confirm a clean
+       candle break/close past that order block / order flow in the trade direction,
+       without invalidating past the sweep extreme.
+    4. Set Stop Loss just past the extreme liquidity sweep (2.0 pips buffer).
+    5. Set Take Profit at 3x risk (Entry +/- 3.0 * Risk).
     """
     symbol = normalize_pair(pair)
     tf = normalize_interval(timeframe)
@@ -290,8 +317,6 @@ def analyze_maee_liquidity(
 
     close_price = float(curr["close"])
     open_price = float(curr["open"])
-    high_price = float(curr["high"])
-    low_price = float(curr["low"])
     ema50_val = float(curr["ema50"])
     ema200_val = float(curr["ema200"])
 
@@ -299,16 +324,16 @@ def analyze_maee_liquidity(
     downtrend = (ema50_val < ema200_val) and (close_price < ema200_val)
 
     sl_pad = 2.0 * pip_size
-    ob_tol = 0.65 * atr
+    break_buffer = 0.25 * pip_size
     signal: Optional[Dict[str, Any]] = None
 
-    # --- UPWARD TREND: Previous SSL swept -> bullish reversal -> pullback into OB + bullish confirmation ---
+    # --- UPTREND: Sweep SSL -> Clean close above Order Block / Order Flow -> BUY (1:3) ---
     if uptrend:
         search_start_bull = max(ssl_idx + 1, n - 18)
         swept_ssl: Optional[float] = None
         sweep_pos_bull: Optional[int] = None
 
-        for k in range(search_start_bull, n - 1):
+        for k in range(search_start_bull, n):
             c_k = work_df.iloc[k]
             if float(c_k["low"]) < ssl:
                 swept_ssl = float(c_k["low"])
@@ -316,59 +341,48 @@ def analyze_maee_liquidity(
                 break
 
         if swept_ssl is not None and sweep_pos_bull is not None:
-            ob_top: Optional[float] = None
-            ob_bot: Optional[float] = None
-            for b_idx in range(sweep_pos_bull, max(0, sweep_pos_bull - 10), -1):
-                b_c = work_df.iloc[b_idx]
-                if float(b_c["close"]) < float(b_c["open"]):
-                    ob_top = float(b_c["high"])
-                    ob_bot = float(b_c["low"])
-                    break
+            ob_zone = _find_order_block_zone(work_df, sweep_pos_bull, direction="BUY", lookback=10)
+            if ob_zone is not None:
+                _, ob_top = ob_zone
+                prior_window = work_df.iloc[sweep_pos_bull:n - 1]
+                not_already_closed_above = (
+                    len(prior_window) == 0 or float(prior_window["close"].max()) <= (ob_top + break_buffer)
+                )
+                sweep_respected = float(work_df.iloc[sweep_pos_bull:n]["low"].min()) >= (swept_ssl - sl_pad)
+                clean_break_close = (
+                    (close_price > open_price)
+                    and (close_price > (ob_top + break_buffer))
+                    and not_already_closed_above
+                    and sweep_respected
+                )
 
-            after_sweep_bull = work_df.iloc[sweep_pos_bull + 1 : n - 1]
-            reversed_up = (
-                len(after_sweep_bull) >= 1
-                and float(after_sweep_bull["close"].max()) > float(work_df.iloc[sweep_pos_bull]["high"])
-                and float(after_sweep_bull["low"].min()) >= (swept_ssl - sl_pad)
-            )
+                if session_allowed and clean_break_close:
+                    entry = close_price
+                    sl_raw = swept_ssl - sl_pad
+                    risk = entry - sl_raw
+                    if risk >= (1.5 * pip_size):
+                        tp_raw = entry + (3.0 * risk)
+                        signal = {
+                            "pair": symbol,
+                            "timeframe": tf,
+                            "direction": "BUY",
+                            "market_structure": f"{session_name} · Uptrend SSL Sweep -> OB Clean Close (1:3)",
+                            "liquidity_zone": format_price(symbol, swept_ssl),
+                            "entry_price": format_price(symbol, entry),
+                            "stop_loss": format_price(symbol, sl_raw),
+                            "take_profit_liquidity": format_price(symbol, tp_raw),
+                            "trailing_atr_exit": format_price(symbol, entry + risk),
+                            "candle_pattern": "SSL Sweep -> OB Close Break",
+                            "status": "ACTIVE",
+                        }
 
-            bullish_retest_confirm = (
-                ob_top is not None
-                and ob_bot is not None
-                and reversed_up
-                and (low_price <= (ob_top + ob_tol))
-                and (high_price >= (ob_bot - ob_tol))
-                and (low_price >= (swept_ssl - sl_pad))
-                and (close_price > open_price)
-            )
-
-            if session_allowed and bullish_retest_confirm:
-                entry = close_price
-                sl_raw = swept_ssl - sl_pad
-                risk = entry - sl_raw
-                if risk >= (1.5 * pip_size):
-                    tp_raw = entry + (3.0 * risk)
-                    signal = {
-                        "pair": symbol,
-                        "timeframe": tf,
-                        "direction": "BUY",
-                        "market_structure": f"{session_name} · Uptrend SSL Sweep -> OB (1:3)",
-                        "liquidity_zone": format_price(symbol, swept_ssl),
-                        "entry_price": format_price(symbol, entry),
-                        "stop_loss": format_price(symbol, sl_raw),
-                        "take_profit_liquidity": format_price(symbol, tp_raw),
-                        "trailing_atr_exit": format_price(symbol, entry + risk),
-                        "candle_pattern": "Uptrend SSL Sweep -> OB",
-                        "status": "ACTIVE",
-                    }
-
-    # --- DOWNWARD TREND: Previous BSL swept -> bearish reversal -> pullback into OB + bearish confirmation ---
+    # --- DOWNTREND: Sweep BSL -> Clean close below Order Block / Order Flow -> SELL (1:3) ---
     if signal is None and downtrend:
         search_start_bear = max(bsl_idx + 1, n - 18)
         swept_bsl: Optional[float] = None
         sweep_pos_bear: Optional[int] = None
 
-        for k in range(search_start_bear, n - 1):
+        for k in range(search_start_bear, n):
             c_k = work_df.iloc[k]
             if float(c_k["high"]) > bsl:
                 swept_bsl = float(c_k["high"])
@@ -376,51 +390,40 @@ def analyze_maee_liquidity(
                 break
 
         if swept_bsl is not None and sweep_pos_bear is not None:
-            ob_top_s: Optional[float] = None
-            ob_bot_s: Optional[float] = None
-            for b_idx in range(sweep_pos_bear, max(0, sweep_pos_bear - 10), -1):
-                b_c = work_df.iloc[b_idx]
-                if float(b_c["close"]) > float(b_c["open"]):
-                    ob_top_s = float(b_c["high"])
-                    ob_bot_s = float(b_c["low"])
-                    break
+            ob_zone_s = _find_order_block_zone(work_df, sweep_pos_bear, direction="SELL", lookback=10)
+            if ob_zone_s is not None:
+                ob_bot, _ = ob_zone_s
+                prior_window_s = work_df.iloc[sweep_pos_bear:n - 1]
+                not_already_closed_below = (
+                    len(prior_window_s) == 0 or float(prior_window_s["close"].min()) >= (ob_bot - break_buffer)
+                )
+                sweep_respected_s = float(work_df.iloc[sweep_pos_bear:n]["high"].max()) <= (swept_bsl + sl_pad)
+                clean_break_close_s = (
+                    (close_price < open_price)
+                    and (close_price < (ob_bot - break_buffer))
+                    and not_already_closed_below
+                    and sweep_respected_s
+                )
 
-            after_sweep_bear = work_df.iloc[sweep_pos_bear + 1 : n - 1]
-            reversed_down = (
-                len(after_sweep_bear) >= 1
-                and float(after_sweep_bear["close"].min()) < float(work_df.iloc[sweep_pos_bear]["low"])
-                and float(after_sweep_bear["high"].max()) <= (swept_bsl + sl_pad)
-            )
-
-            bearish_retest_confirm = (
-                ob_top_s is not None
-                and ob_bot_s is not None
-                and reversed_down
-                and (high_price >= (ob_bot_s - ob_tol))
-                and (low_price <= (ob_top_s + ob_tol))
-                and (high_price <= (swept_bsl + sl_pad))
-                and (close_price < open_price)
-            )
-
-            if session_allowed and bearish_retest_confirm:
-                entry = close_price
-                sl_raw = swept_bsl + sl_pad
-                risk = sl_raw - entry
-                if risk >= (1.5 * pip_size):
-                    tp_raw = entry - (3.0 * risk)
-                    signal = {
-                        "pair": symbol,
-                        "timeframe": tf,
-                        "direction": "SELL",
-                        "market_structure": f"{session_name} · Downtrend BSL Sweep -> OB (1:3)",
-                        "liquidity_zone": format_price(symbol, swept_bsl),
-                        "entry_price": format_price(symbol, entry),
-                        "stop_loss": format_price(symbol, sl_raw),
-                        "take_profit_liquidity": format_price(symbol, tp_raw),
-                        "trailing_atr_exit": format_price(symbol, entry - risk),
-                        "candle_pattern": "Downtrend BSL Sweep -> OB",
-                        "status": "ACTIVE",
-                    }
+                if session_allowed and clean_break_close_s:
+                    entry = close_price
+                    sl_raw = swept_bsl + sl_pad
+                    risk = sl_raw - entry
+                    if risk >= (1.5 * pip_size):
+                        tp_raw = entry - (3.0 * risk)
+                        signal = {
+                            "pair": symbol,
+                            "timeframe": tf,
+                            "direction": "SELL",
+                            "market_structure": f"{session_name} · Downtrend BSL Sweep -> OB Clean Close (1:3)",
+                            "liquidity_zone": format_price(symbol, swept_bsl),
+                            "entry_price": format_price(symbol, entry),
+                            "stop_loss": format_price(symbol, sl_raw),
+                            "take_profit_liquidity": format_price(symbol, tp_raw),
+                            "trailing_atr_exit": format_price(symbol, entry - risk),
+                            "candle_pattern": "BSL Sweep -> OB Close Break",
+                            "status": "ACTIVE",
+                        }
 
     recent_window = work_df.iloc[-12:]
     swing_origin = float(recent_window.iloc[0]["open"])
