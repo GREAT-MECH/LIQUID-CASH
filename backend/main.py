@@ -344,7 +344,7 @@ def analyze_maee_liquidity(
             ob_zone = _find_order_block_zone(work_df, sweep_pos_bull, direction="BUY", lookback=10)
             if ob_zone is not None:
                 _, ob_top = ob_zone
-                prior_window = work_df.iloc[sweep_pos_bull:n - 1]
+                prior_window = work_df.iloc[sweep_pos_bull : n - 1]
                 not_already_closed_above = (
                     len(prior_window) == 0 or float(prior_window["close"].max()) <= (ob_top + break_buffer)
                 )
@@ -393,7 +393,7 @@ def analyze_maee_liquidity(
             ob_zone_s = _find_order_block_zone(work_df, sweep_pos_bear, direction="SELL", lookback=10)
             if ob_zone_s is not None:
                 ob_bot, _ = ob_zone_s
-                prior_window_s = work_df.iloc[sweep_pos_bear:n - 1]
+                prior_window_s = work_df.iloc[sweep_pos_bear : n - 1]
                 not_already_closed_below = (
                     len(prior_window_s) == 0 or float(prior_window_s["close"].min()) >= (ob_bot - break_buffer)
                 )
